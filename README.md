@@ -39,7 +39,7 @@ The smaller interval's status reports its own no-wick condition(s), or `Has wick
 
 ## Run free in the cloud (GitHub Actions) — recommended
 
-No server, no credit card. A scheduled GitHub Actions workflow checks for new closed candles every ~5 minutes and sends Telegram alerts; state is kept on a `state` branch so nothing is duplicated or lost between runs (missed candles are caught up automatically).
+A GitHub Actions job runs for about 5.3 hours, checking for new closed candles every minute and sending Telegram alerts. Before it ends, it starts the next run itself, so monitoring is continuous. (GitHub throttles frequent `cron` schedules, so a `*/5` schedule does not work reliably.) An hourly cron is kept as a backup restart. State is kept on a `state` branch so nothing is duplicated or lost between runs (missed candles are caught up automatically). You will see one long-running workflow run in the *Actions* tab, not one run every 5 minutes.
 
 1. Fill in `.env` (Telegram token + chat ID, see below).
 2. Run in PowerShell from this folder: `.\deploy.ps1`
@@ -48,7 +48,7 @@ No server, no credit card. A scheduled GitHub Actions workflow checks for new cl
 
 Notes:
 - Optional settings (`SYMBOLS`, `TIMEFRAMES`, `DELTA_API_BASE`) are copied from `.env` to repository variables; change them later under *Settings → Secrets and variables → Actions → Variables*.
-- GitHub may delay scheduled runs by several minutes, so alerts can arrive a few minutes after candle close.
+- Alerts arrive within about a minute of candle close.
 - Scheduled workflows are disabled after 60 days without repo activity; the monitor's own state commits count as activity, but if it ever stops, re-enable it in the *Actions* tab.
 - If Delta's API rejects GitHub's US-based IPs, the Actions log will show HTTP 403/451 errors; in that case use an always-free VM in an India/Asia region instead.
 - Do not run the local monitor and the cloud one at the same time (you'd get duplicate alerts).

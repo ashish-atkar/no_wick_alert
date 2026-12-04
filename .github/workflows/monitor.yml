@@ -2,8 +2,8 @@ name: No-wick monitor
 
 on:
   schedule:
-    # GitHub may delay scheduled runs by a few minutes; missed candles are caught up from saved state.
-    - cron: "*/5 * * * *"
+    # Backup only: GitHub throttles frequent crons. The job re-dispatches itself before it ends.
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       test_telegram:
@@ -13,7 +13,9 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
+# One run at a time; a newly queued run waits for the current one to finish.
 concurrency:
   group: no-wick-monitor
   cancel-in-progress: false
@@ -21,13 +23,15 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     env:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       SYMBOLS: ${{ vars.SYMBOLS || 'BTCUSD,ETHUSD' }}
       TIMEFRAMES: ${{ vars.TIMEFRAMES || '15m,30m,1h,4h' }}
       DELTA_API_BASE: ${{ vars.DELTA_API_BASE || 'https://api.india.delta.exchange' }}
+      GH_TOKEN: ${{ github.token }}
+      LOOP_SECONDS: "19200"
     steps:
       - uses: actions/checkout@v4
 
@@ -42,37 +46,43 @@ jobs:
         if: ${{ inputs.test_telegram }}
         run: python main.py --test
 
-      - name: Restore state from "state" branch
+      - name: Monitor loop (checks every minute for about 5.3 hours)
         if: ${{ !inputs.test_telegram }}
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          MAIN_REF=$(git rev-parse HEAD)
+
           if git fetch --depth=1 origin state 2>/dev/null; then
             git show FETCH_HEAD:state.json > state.json
           else
-            echo "No saved state yet; first run will set baselines."
+            echo "No saved state yet; first pass sets baselines."
           fi
+          cp -f state.json /tmp/saved_state.json 2>/dev/null || echo '{}' > /tmp/saved_state.json
 
-      - name: Check for new candles
-        id: monitor
-        if: ${{ !inputs.test_telegram }}
-        continue-on-error: true
-        run: python main.py --once
+          save_state() {
+            [ -f state.json ] || return 0
+            cmp -s state.json /tmp/saved_state.json && return 0
+            cp -f state.json /tmp/current_state.json
+            git checkout -q --orphan state-tmp
+            git rm -rf -q --cached . > /dev/null
+            git add -f state.json
+            git commit -q -m "Update state"
+            if git push -q --force origin state-tmp:state; then
+              cp -f state.json /tmp/saved_state.json
+            fi
+            git checkout -q --force "$MAIN_REF"
+            git branch -q -D state-tmp
+            cp -f /tmp/current_state.json state.json
+          }
 
-      - name: Save state to "state" branch
-        if: ${{ !inputs.test_telegram && hashFiles('state.json') != '' }}
-        run: |
-          git fetch --depth=1 origin state 2>/dev/null && git show FETCH_HEAD:state.json > /tmp/old_state.json || echo '{}' > /tmp/old_state.json
-          if cmp -s state.json /tmp/old_state.json; then
-            echo "State unchanged."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan state-tmp
-          git rm -rf --cached . > /dev/null
-          git add -f state.json
-          git commit -m "Update state" > /dev/null
-          git push --force origin state-tmp:state
+          end=$((SECONDS + LOOP_SECONDS))
+          while [ "$SECONDS" -lt "$end" ]; do
+            python main.py --once || true
+            save_state || echo "State save failed; will retry next pass."
+            sleep $((63 - 10#$(date +%S)))
+          done
 
-      - name: Fail run if monitoring failed
-        if: ${{ steps.monitor.outcome == 'failure' }}
-        run: exit 1
+      - name: Start next run
+        if: ${{ !inputs.test_telegram && !cancelled() }}
+        run: gh workflow run monitor.yml --repo "$GITHUB_REPOSITORY"
